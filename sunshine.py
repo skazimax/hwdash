@@ -188,6 +188,14 @@ def evaluate(policy, now, used_s):
     return {**res, **regular}
 
 
+def extension_only(policy, now, used_s):
+    """True while a device may stream only thanks to an extension: the regular rules would refuse it."""
+    p = {**empty_policy(), **(policy or {})}
+    if not (p["allow_until"] and now < p["allow_until"]):
+        return False
+    return evaluate(p, now, used_s)["allowed"] and not evaluate({**p, "allow_until": None}, now, used_s)["allowed"]
+
+
 def today_windows(policy, now):
     """Allowed windows of today as [start_ts, end_ts] for the day timeline."""
     p = {**empty_policy(), **(policy or {})}
@@ -233,7 +241,8 @@ CREATE TABLE IF NOT EXISTS stream_launches (
     id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, end_ts INTEGER, uuid TEXT, name TEXT, app TEXT,
     width INTEGER, height INTEGER, fps INTEGER, denied INTEGER NOT NULL DEFAULT 0, reason TEXT);
 CREATE TABLE IF NOT EXISTS stream_usage (
-    id INTEGER PRIMARY KEY, launch_id INTEGER, uuid TEXT, start INTEGER NOT NULL, end INTEGER);
+    id INTEGER PRIMARY KEY, launch_id INTEGER, uuid TEXT, start INTEGER NOT NULL, end INTEGER,
+    extra INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS stream_actions (
     id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, uuid TEXT, action TEXT NOT NULL, detail TEXT);
 CREATE INDEX IF NOT EXISTS stream_usage_uuid ON stream_usage (uuid, start);
@@ -248,6 +257,9 @@ class StreamDB:
         self.db = sqlite3.connect(path, timeout=10, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
+        if "extra" not in [r[1] for r in self.db.execute("PRAGMA table_info(stream_usage)")]:
+            self.db.execute("ALTER TABLE stream_usage ADD COLUMN extra INTEGER NOT NULL DEFAULT 0")  # before 1.3
+            self.db.commit()
         self.lock = threading.Lock()
 
     def q(self, sql, args=()):
@@ -275,12 +287,12 @@ class StreamDB:
         self.w("UPDATE stream_launches SET end_ts = ? WHERE end_ts IS NULL AND denied = 0", (ts,))
 
     def open_usage(self):
-        rows = self.q("SELECT id, launch_id, uuid, start FROM stream_usage WHERE end IS NULL ORDER BY id DESC LIMIT 1")
-        return dict(zip(("id", "launch_id", "uuid", "start"), rows[0])) if rows else None
+        rows = self.q("SELECT id, launch_id, uuid, start, extra FROM stream_usage WHERE end IS NULL ORDER BY id DESC LIMIT 1")
+        return dict(zip(("id", "launch_id", "uuid", "start", "extra"), rows[0])) if rows else None
 
-    def start_usage(self, ts, launch):
-        self.w("INSERT INTO stream_usage (launch_id, uuid, start) VALUES (?,?,?)",
-               (launch and launch["id"], launch and launch["uuid"], ts))
+    def start_usage(self, ts, launch, extra=False):
+        self.w("INSERT INTO stream_usage (launch_id, uuid, start, extra) VALUES (?,?,?,?)",
+               (launch and launch["id"], launch and launch["uuid"], ts, int(extra)))
 
     def end_usage(self, ts):
         self.w("UPDATE stream_usage SET end = MAX(start, ?) WHERE end IS NULL", (ts,))
@@ -291,6 +303,14 @@ class StreamDB:
         for uuid, s, e in self.q("SELECT uuid, start, end FROM stream_usage"
                                  " WHERE start < ? AND (end IS NULL OR end > ?) ORDER BY start", (end, start)):
             out.setdefault(uuid, []).append([max(s, start), min(e if e is not None else now, end)])
+        return out
+
+    def usage(self, start, end, now):
+        """{uuid: [[start, end, extra], ...]}: like intervals(), and whether the time came from an extension."""
+        out = {}
+        for uuid, s, e, extra in self.q("SELECT uuid, start, end, extra FROM stream_usage"
+                                        " WHERE start < ? AND (end IS NULL OR end > ?) ORDER BY start", (end, start)):
+            out.setdefault(uuid, []).append([max(s, start), min(e if e is not None else now, end), bool(extra)])
         return out
 
     def used_today(self, uuid, now):
@@ -548,7 +568,8 @@ class StreamManager:
             self.connected, self.connected_since, self.codec, self.bitrate = True, ts, None, None
             if record:
                 self.db.end_usage(int(ts))  # a missed DISCONNECTED
-                self.db.start_usage(int(ts), self.db.active_launch())
+                launch = self.db.active_launch()
+                self.db.start_usage(int(ts), launch, launch is not None and self._extension_only(launch["uuid"], ts))
         elif kind == "disconnected":
             self.connected, self.disconnected_since = False, ts
             if record:
@@ -594,6 +615,7 @@ class StreamManager:
                     self.db.end_usage(int(now))
                     launch = None
                 self._enforce(now, launch)
+                self._tag_usage(now)
                 self.error = None
             except (OSError, ValueError, urllib.error.URLError) as e:  # Sunshine down, bad credentials
                 self.error = str(e)
@@ -645,6 +667,28 @@ class StreamManager:
 
     def _eval(self, uuid, now):
         return evaluate(self.policy(uuid), now, self.db.used_today(uuid, now))
+
+    def _extension_only(self, uuid, now):
+        return bool(uuid) and extension_only(self.policy(uuid), now, self.db.used_today(uuid, now))
+
+    def _tag_usage(self, now):
+        """Splits the open interval when the stream starts or stops running on an extension only,
+        so that the parent's extra time can be told apart from the regular limit."""
+        current = self.db.open_usage()
+        if not current or not current["uuid"] or not self._eval(current["uuid"], now)["allowed"]:
+            return  # a refused stream is being closed: its last seconds stay as they are
+        extra = self._extension_only(current["uuid"], now)
+        if extra != bool(current["extra"]):
+            self.db.end_usage(int(now))
+            self.db.start_usage(int(now), {"id": current["launch_id"], "uuid": current["uuid"]}, extra)
+
+    def usage(self, start, end):
+        """Connected intervals of every client in [start, end), at most HISTORY_DAYS back."""
+        now = time.time()
+        start = max(float(start), now - HISTORY_DAYS * 86400)
+        if not start < end:
+            raise ValueError("since must be before until")
+        return {"now": now, "usage": self.db.usage(start, end, now)}
 
     def _enforce(self, now, launch):
         for c in self.clients:

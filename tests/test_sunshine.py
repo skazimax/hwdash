@@ -56,6 +56,13 @@ class EvaluateTest(unittest.TestCase):
         ev = sunshine.evaluate(schedule(allow_until=WED_17 + 600), WED_17, 0)
         self.assertEqual(ev["ends_at"], WED_17 + 3 * 3600)
 
+    def test_extension_only_when_the_rules_would_refuse(self):
+        self.assertTrue(sunshine.extension_only(schedule(allow_until=WED_17 + 4 * 3600), WED_17 + 3.5 * 3600, 0))
+        self.assertFalse(sunshine.extension_only(schedule(allow_until=WED_17 + 600), WED_17, 0))  # inside the window
+        self.assertTrue(sunshine.extension_only(schedule(limit_weekday=10, allow_until=WED_17 + 600), WED_17, 600))
+        self.assertFalse(sunshine.extension_only(schedule(allow_until=WED_17 - 1), WED_17 + 3.5 * 3600, 0))
+        self.assertFalse(sunshine.extension_only(schedule(block_until=WED_17 + 600, allow_until=WED_17 + 900), WED_17, 0))
+
     def test_blocked_and_always(self):
         self.assertFalse(sunshine.evaluate({"mode": "blocked"}, WED_17, 0)["allowed"])
         self.assertTrue(sunshine.evaluate({"mode": "always", "limit_weekday": 0}, WED_17, 10**6)["allowed"])
@@ -181,6 +188,36 @@ class ManagerTest(unittest.TestCase):
         self.assertIsNone(self.mgr.game_close)
         self.mgr.tick(self.at + 5 * 60 + 1)
         self.assertEqual(len(self.mgr.game_procs.running()), 1)
+
+    def test_time_on_an_extension_is_tagged_apart(self):
+        self.mgr.tick(self.mgr.connected_since + 60)  # regular time first
+        self.time_up()
+        until = self.at + 900
+        self.mgr.policies[self.kid]["allow_until"] = until  # what "extend" sets
+        self.mgr._on_log(self.at + 60, "connected", None)
+        self.mgr.api.busy = True
+        self.mgr.tick(self.at + 120)
+        self.mgr.tick(until + 1)  # the extension is over: the stream is closed
+        self.mgr.tick(until + 5)  # and seen as disconnected
+        rows = self.mgr.db.usage(self.at - 1, until + 86400, until + 10)[self.kid]
+        self.assertEqual(rows, [[int(self.at - 1), int(self.at + 60), False], [int(self.at + 60), int(until + 5), True]])
+
+    def test_usage_lists_intervals_across_days(self):
+        db = self.mgr.db
+        db.w("INSERT INTO stream_usage (uuid, start, end, extra) VALUES ('X', ?, ?, 1)", (WED_17 - 86400, WED_17 - 86000))
+        db.w("INSERT INTO stream_usage (uuid, start, end) VALUES ('X', ?, ?)", (WED_17, WED_17 + 600))
+        self.assertEqual(db.usage(WED_17 - 2 * 86400, WED_17 + 86400, WED_17 + 900)["X"],
+                         [[WED_17 - 86400, WED_17 - 86000, True], [WED_17, WED_17 + 600, False]])
+
+    def test_old_database_gets_the_extra_column(self):
+        path = Path(tempfile.mkdtemp()) / "old.db"
+        import sqlite3
+        c = sqlite3.connect(path)
+        c.execute("CREATE TABLE stream_usage (id INTEGER PRIMARY KEY, launch_id INTEGER, uuid TEXT, start INTEGER NOT NULL, end INTEGER)")
+        c.execute("INSERT INTO stream_usage (uuid, start, end) VALUES ('X', 1, 2)")
+        c.commit()
+        c.close()
+        self.assertEqual(sunshine.StreamDB(path).usage(0, 10, 10), {"X": [[1, 2, False]]})
 
     def test_reconnecting_keeps_the_game(self):
         self.time_up()

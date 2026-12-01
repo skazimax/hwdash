@@ -646,6 +646,14 @@ def make_handler(collector, store, ui_config, state, step, stream=None, net=None
                                          "embeds": [{"id": e["id"], "title": e["title"]} for e in embeds]}})
             elif url.path == "/api/stream" and stream:
                 self.send_json(stream.snapshot(self.headers.get("X-Hwdash-Token")))
+            elif url.path == "/api/stream/usage" and stream:
+                q = parse_qs(url.query)
+                try:
+                    since = float(q["since"][0])
+                    until = float(q.get("until", [time.time()])[0])
+                    self.send_json(stream.usage(since, until))
+                except (KeyError, ValueError):
+                    self.send_body(400, b"since (and until) are unix seconds", "text/plain")
             elif url.path == "/api/topology" and net:
                 self.send_json(net.snapshot())
             elif url.path == "/api/config":
